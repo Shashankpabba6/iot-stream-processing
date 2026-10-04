@@ -1,0 +1,60 @@
+x-app: &app
+  build: .
+  image: iot-stream:latest
+  environment:
+    KAFKA_BROKERS: redpanda:9092
+    PG_DSN: postgresql://iot:iot@postgres:5432/iot
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda start --smp 1 --memory 512M --overprovisioned --node-id 0 --check=false
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092"]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -q 'Healthy:.*true'"]
+      interval: 5s
+      retries: 20
+
+  # creates topics with explicit partition counts instead of relying on auto-create
+  topics:
+    image: redpandadata/redpanda:v24.2.7
+    depends_on: { redpanda: { condition: service_healthy } }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        rpk topic create telemetry.raw -p 6 -X brokers=redpanda:9092 || true;
+        rpk topic create telemetry.alerts telemetry.dlq telemetry.late -p 1 -X brokers=redpanda:9092 || true
+
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: iot, POSTGRES_PASSWORD: iot, POSTGRES_DB: iot }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iot"]
+      interval: 3s
+      retries: 20
+
+  processor:
+    <<: *app
+    depends_on:
+      topics: { condition: service_completed_successfully }
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
+  producer:
+    <<: *app
+    command: ["python", "-m", "stream.producer"]
+    depends_on:
+      topics: { condition: service_completed_successfully }
+
+  report:
+    <<: *app
+    command: ["python", "-m", "stream.report"]
+    profiles: ["tools"]
+
+  tests:
+    <<: *app
+    command: ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    profiles: ["tools"]
